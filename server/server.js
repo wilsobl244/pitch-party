@@ -1,79 +1,23 @@
-// Add login authentication : save users
+"use strict";
 
+/*
+    Lumpia Fart — game server
+    Express (static files) + Socket.IO (game + chat) + PostgreSQL (accounts).
 
-// * Bugs *
-// Sometimes server crashes, mobile players cant see full card stack of traits,
+    Room players are keyed by their *current* socket id. When a player
+    reconnects (refresh, phone lock screen, flaky wifi) their entry is
+    migrated to the new socket id, so every game structure stays consistent.
+*/
 
-// fuck
+require("dotenv").config({ quiet: true });
 
-
-
-// server.js — Interviewer Mode + rooms list + private rooms (passcodes) + safety guards (hardened) + progressive reveal
 const express = require("express");
 const http = require("http");
-const { Server } = require("socket.io");
 const path = require("path");
 const crypto = require("crypto");
+const { Server } = require("socket.io");
 
-
-
-const app = express();
-const server = http.createServer(app);
-const io = new Server(server, {
-  cors: {
-    origin: "*", // tighten in prod
-    methods: ["GET", "POST"]
-  }
-});
-
-
-const {
-    createChatSystem
-} = require("./chat");
-
-app.use(express.static(path.join(__dirname, "public")));
-
-// ---------- config / guards ----------
-const MAX_ROOMS = 200;
-const MAX_PLAYERS_PER_ROOM = 12;
-const MAX_NAME_LEN = 24;
-
-const CREATE_JOIN_COOLDOWN_MS = 1500;
-const ACTION_COOLDOWN_MS = 250; // generic small guard
-const ROOM_IDLE_MS = 45 * 60 * 1000; // 45 min since last activity
-const ROOM_LIST_LIMIT = 50;
-
-const MATCH_WIN_SCORE = 5;
-
-const RECONNECT_GRACE_MS =
-    90 * 1000;
-
-
-
-const rooms = new Map(); // Map<roomCode, RoomState>
-
-
-const chatSystem = createChatSystem({
-    io,
-    rooms,
-    touchRoom
-});
-
-
-// Permanent browser playerId -> current room/socket information
-const playerSessions = new Map();
-
-
-const lastActionAt = new Map(); // Map<socketId, number>
-
-const lastCreateJoinAt = new Map(); // Map<socketId, number>
-
-
-const {
-    pool,
-    initializeDatabase
-} = require("./database");
-
+const { pool, initializeDatabase } = require("./database");
 const {
     registerAccount,
     loginAccount,
@@ -81,45 +25,31 @@ const {
     createLoginToken,
     deleteLoginToken
 } = require("./auth");
+const { createChatSystem } = require("./chat");
+const { JOBS, TRAITS, TWISTS } = require("./decks");
 
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
 
+const PORT = process.env.PORT || 3000;
 
+const MAX_ROOMS = 200;
+const MAX_PLAYERS_PER_ROOM = 12;
+const MIN_PLAYERS = 2;
+const MAX_NAME_LEN = 24;
+const HAND_SIZE = 6;
+const TRAITS_PER_CANDIDATE = 3;
+const JOB_CHOICES = 5;
+const TWIST_CHOICES = 3;
+const MATCH_WIN_SCORE = 5;
 
-function now() { return Date.now(); }
-function tooSoon(map, id, cooldown) {
-  const t = map.get(id) || 0;
-  if (now() - t < cooldown) return true;
-  map.set(id, now());
-  return false;
-}
-function touchRoom(R) {
-    if (!R || typeof R !== "object") {
-        return;
-    }
-
-    R.lastActivityAt = now();
-}
-
-
-function esc(s) { return String(s).replace(/[<>]/g, m => (m === "<" ? "&lt;" : "&gt;")).replace(/[\x00-\x1F]/g, ""); }
-
-
-
-function cleanGameName(value) {
-    const name =
-        esc(String(value ?? "").trim());
-
-    if (!name) {
-        return null;
-    }
-
-    if (name.length > MAX_NAME_LEN) {
-        return null;
-    }
-
-    return name;
-}
-
+const CREATE_JOIN_COOLDOWN_MS = 1200;
+const ACTION_COOLDOWN_MS = 200;
+const ROOM_IDLE_MS = 45 * 60 * 1000;
+const ROOM_LIST_LIMIT = 50;
+const RECONNECT_GRACE_MS = 90 * 1000;
+const TOMATO_COOLDOWN_MS = 4000;
 
 const VALID_AVATARS = new Set([
     "bossbaby.png",
@@ -129,879 +59,660 @@ const VALID_AVATARS = new Set([
     "avatar4.png"
 ]);
 
-function cleanAvatar(value) {
+// ---------------------------------------------------------------------------
+// App / sockets
+// ---------------------------------------------------------------------------
 
-    const avatar =
-        String(value || "").trim();
+const app = express();
+const server = http.createServer(app);
 
-    if (!VALID_AVATARS.has(avatar)) {
-        return "bossbaby.png";
-    }
+const io = new Server(server, {
+    // Same-origin by default. Set CORS_ORIGIN if the page is hosted elsewhere.
+    cors: process.env.CORS_ORIGIN
+        ? { origin: process.env.CORS_ORIGIN.split(","), methods: ["GET", "POST"] }
+        : undefined,
+    pingInterval: 20000,
+    pingTimeout: 25000,
+    maxHttpBufferSize: 16 * 1024
+});
 
-    return avatar;
+app.disable("x-powered-by");
+
+app.get("/healthz", (_req, res) => {
+    res.json({ ok: true, rooms: rooms.size });
+});
+
+app.use(
+    express.static(path.join(__dirname, "public"), {
+        extensions: ["html"],
+        setHeaders(res, filePath) {
+            // Code changes should show up right away; images can be cached.
+            if (/\.(html|js|css)$/.test(filePath)) {
+                res.setHeader("Cache-Control", "no-cache");
+            } else {
+                res.setHeader("Cache-Control", "public, max-age=86400");
+            }
+        }
+    })
+);
+
+/** @type {Map<string, any>} roomCode -> room state */
+const rooms = new Map();
+
+/** accountId -> { roomCode, socketId, disconnectTimer } */
+const playerSessions = new Map();
+
+const lastActionAt = new Map();
+const lastCreateJoinAt = new Map();
+const lastTomatoAt = new Map(); // accountId -> time (survives reconnects, so no refresh-spamming)
+
+const chatSystem = createChatSystem({ io, rooms, touchRoom });
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+function now() {
+    return Date.now();
 }
 
+function tooSoon(map, id, cooldown) {
+    const t = map.get(id) || 0;
+    if (now() - t < cooldown) return true;
+    map.set(id, now());
+    return false;
+}
 
+function touchRoom(R) {
+    if (R && typeof R === "object") R.lastActivityAt = now();
+}
+
+/** Plain-text name: no control characters, single spaces. The client escapes on render. */
+function cleanGameName(value) {
+    if (typeof value !== "string") return null;
+    const name = value
+        .replace(/[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E]/g, "")
+        .replace(/\s+/g, " ")
+        .trim();
+    if (!name || Array.from(name).length > MAX_NAME_LEN) return null;
+    return name;
+}
+
+function cleanAvatar(value) {
+    const avatar = String(value || "").trim();
+    return VALID_AVATARS.has(avatar) ? avatar : "bossbaby.png";
+}
 
 function hashPass(s) {
-    return crypto
-        .createHash("sha256")
-        .update(String(s))
-        .digest("hex");
+    return crypto.createHash("sha256").update(String(s)).digest("hex");
 }
 
-function isValidPlayerId(value) {
-    return (
-        typeof value === "string" &&
-        value.length >= 12 &&
-        value.length <= 128 &&
-        /^[a-zA-Z0-9_-]+$/.test(value)
-    );
+function safeEqualHex(a, b) {
+    const x = Buffer.from(String(a || ""), "hex");
+    const y = Buffer.from(String(b || ""), "hex");
+    return x.length === y.length && x.length > 0 && crypto.timingSafeEqual(x, y);
+}
+
+function shuffle(arr) {
+    for (let i = arr.length - 1; i > 0; i--) {
+        const j = crypto.randomInt(0, i + 1);
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+}
+
+function makeCode() {
+    const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ";
+    for (let attempt = 0; attempt < 1000; attempt++) {
+        let c = "";
+        for (let i = 0; i < 4; i++) c += letters[crypto.randomInt(0, letters.length)];
+        if (!rooms.has(c)) return c;
+    }
+    return null;
 }
 
 function moveObjectKey(object, oldKey, newKey) {
     if (!object || oldKey === newKey) return;
-
-    if (
-        Object.prototype.hasOwnProperty.call(
-            object,
-            oldKey
-        )
-    ) {
+    if (Object.prototype.hasOwnProperty.call(object, oldKey)) {
         object[newKey] = object[oldKey];
         delete object[oldKey];
     }
 }
 
-function replaceIdInArray(array, oldId, newId) {
-    if (!Array.isArray(array)) return array;
+function replaceId(array, oldId, newId) {
+    return Array.isArray(array) ? array.map((id) => (id === oldId ? newId : id)) : array;
+}
 
-    return array.map((id) =>
-        id === oldId ? newId : id
+function playerIds(R) {
+    return Object.keys(R.players || {});
+}
+
+function connectedIds(R) {
+    return playerIds(R).filter((id) => R.players[id]?.connected !== false);
+}
+
+function candidateIds(R) {
+    return playerIds(R).filter((id) => id !== R.interviewerId);
+}
+
+function draw(R, deckName, fresh) {
+    if (!Array.isArray(R.deck[deckName]) || R.deck[deckName].length === 0) {
+        R.deck[deckName] = shuffle(fresh.slice());
+    }
+    return R.deck[deckName].pop();
+}
+
+// ---------------------------------------------------------------------------
+// Emits
+// ---------------------------------------------------------------------------
+
+function publicPlayers(R) {
+    return Object.fromEntries(
+        Object.entries(R.players || {}).map(([id, p]) => [
+            id,
+            {
+                name: p?.name ?? "Player",
+                avatar: p?.avatar ?? "bossbaby.png",
+                score: p?.score ?? 0,
+                connected: p?.connected !== false,
+                isHost: id === R.hostId
+            }
+        ])
     );
 }
 
-function migratePlayerSocket(
-    R,
-    oldSocketId,
-    newSocketId
-) {
-    if (!R || !R.players?.[oldSocketId]) {
-        return false;
-    }
+function emitLobby(code) {
+    const R = rooms.get(code);
+    if (!R) return;
+    io.to(code).emit("lobbyState", {
+        room: code,
+        isPrivate: !!R.isPrivate,
+        hostId: R.hostId,
+        phase: R.phase,
+        minPlayers: MIN_PLAYERS,
+        maxPlayers: MAX_PLAYERS_PER_ROOM,
+        matchWinScore: MATCH_WIN_SCORE,
+        players: publicPlayers(R)
+    });
+}
 
-    if (oldSocketId === newSocketId) {
-        R.players[newSocketId].connected = true;
-        R.players[newSocketId].socketId = newSocketId;
-        return true;
-    }
+function emitGameState(code, onlyPlayerKey = null) {
+    const R = rooms.get(code);
+    if (!R || R.phase === "lobby") return;
 
-    const migratedPlayer =
-        R.players[oldSocketId];
+    const players = R.players || {};
+    const submissions = R.submissions || {};
+    const revealed = R.revealed || {};
+    const twists = R.twistsAssigned || {};
 
-    R.players[newSocketId] = {
-        ...migratedPlayer,
-        socketId: newSocketId,
-        connected: true
+    // Public lineup: only traits that have been revealed on stage.
+    const pubSubmissions = Object.fromEntries(
+        Object.entries(submissions).map(([pid, s]) => [
+            pid,
+            {
+                id: pid,
+                name: players[pid]?.name || "Left the game",
+                avatar: players[pid]?.avatar || "bossbaby.png",
+                traits: revealed[pid] || [],
+                twist: twists[pid] || null,
+                winner: !!s.winner
+            }
+        ])
+    );
+
+    const curId = R.currentCandidateId || null;
+    const curRevealed = curId ? (revealed[curId] || []).length : 0;
+    const curTwist = curId ? twists[curId] || null : null;
+
+    const pub = {
+        room: code,
+        phase: R.phase,
+        round: R.round,
+        hostId: R.hostId,
+        interviewerId: R.interviewerId,
+        interviewerName: players[R.interviewerId]?.name || "—",
+        currentJob: R.currentJob,
+        submissions: pubSubmissions,
+        // Who has locked in traits (names only, never the traits).
+        lockedIn: Object.keys(submissions),
+        candidates: candidateIds(R),
+        players: publicPlayers(R),
+        leaderboard: Object.entries(players)
+            .map(([id, p]) => ({
+                id,
+                name: p?.name ?? "Player",
+                avatar: p?.avatar ?? "bossbaby.png",
+                score: p?.score ?? 0,
+                connected: p?.connected !== false
+            }))
+            .sort((a, b) => b.score - a.score),
+        currentCandidateId: curId,
+        currentCandidateTwist: curTwist,
+        stageIndex: R.stageIndex || 0,
+        stageTotal: (R.stageOrder || []).length,
+        canAssignTwist: R.phase === "reveal" && !!curId && curRevealed === TRAITS_PER_CANDIDATE && !curTwist,
+        canEndTurn: R.phase === "reveal" && !!curId && !!curTwist,
+        revealed,
+        winnerId: Object.keys(submissions).find((id) => submissions[id].winner) || null,
+        matchOver: !!R.matchOver,
+        matchWinner: R.matchWinner,
+        matchWinScore: MATCH_WIN_SCORE
     };
 
-    delete R.players[oldSocketId];
+    const send = (playerKey) => {
+        const player = players[playerKey];
+        if (!player || player.connected === false) return;
+        const isInterviewer = playerKey === R.interviewerId;
+        io.to(player.socketId || playerKey).emit("gameState", {
+            ...pub,
+            myId: playerKey,
+            isHost: playerKey === R.hostId,
+            isInterviewer,
+            jobOptions: isInterviewer && R.phase === "chooseJob" ? R.jobOptions || [] : [],
+            twistBank: isInterviewer && R.phase === "reveal" ? R.twistBank || [] : [],
+            hand: R.phase === "chooseTraits" && !isInterviewer ? player.hand || [] : [],
+            myTraits: submissions[playerKey]?.traits || [],
+            submitted: !!submissions[playerKey]
+        });
+    };
 
-    moveObjectKey(
-        R.submissions,
-        oldSocketId,
-        newSocketId
-    );
-
-    moveObjectKey(
-        R.twistsAssigned,
-        oldSocketId,
-        newSocketId
-    );
-
-    moveObjectKey(
-        R.revealed,
-        oldSocketId,
-        newSocketId
-    );
-
-    if (R.hostId === oldSocketId) {
-        R.hostId = newSocketId;
-    }
-
-    if (R.interviewerId === oldSocketId) {
-        R.interviewerId = newSocketId;
-    }
-
-    if (R.currentCandidateId === oldSocketId) {
-        R.currentCandidateId = newSocketId;
-    }
-
-    if (R.matchWinner === oldSocketId) {
-        R.matchWinner = newSocketId;
-    }
-
-    R._order = replaceIdInArray(
-        R._order,
-        oldSocketId,
-        newSocketId
-    );
-
-    R.stageOrder = replaceIdInArray(
-        R.stageOrder,
-        oldSocketId,
-        newSocketId
-    );
-
-    return true;
+    if (onlyPlayerKey) send(onlyPlayerKey);
+    else Object.keys(players).forEach(send);
 }
-function permanentlyRemovePlayer(
-    code,
-    oldSocketId,
-    fallbackName
-) {
-    const R = rooms.get(code);
 
-    if (!R || !R.players?.[oldSocketId]) {
+function emitRoom(code) {
+    emitLobby(code);
+    emitGameState(code);
+}
+
+function getRoomList() {
+    const list = [];
+    for (const [code, R] of rooms.entries()) {
+        if (R.isPrivate) continue;
+        const hostName = R.players[R.hostId]?.name || null;
+        list.push({
+            code,
+            hostName,
+            players: playerIds(R).length,
+            maxPlayers: MAX_PLAYERS_PER_ROOM,
+            phase: R.phase || "lobby",
+            round: R.round || 0,
+            createdAt: R.createdAt
+        });
+    }
+    return list.sort((a, b) => b.createdAt - a.createdAt).slice(0, ROOM_LIST_LIMIT);
+}
+
+let roomListTimer = null;
+function broadcastRoomList() {
+    // Coalesce bursts of changes into one broadcast.
+    if (roomListTimer) return;
+    roomListTimer = setTimeout(() => {
+        roomListTimer = null;
+        io.emit("roomList", getRoomList());
+    }, 150);
+}
+
+// ---------------------------------------------------------------------------
+// Round flow
+// ---------------------------------------------------------------------------
+
+function refillTwistChoices(R) {
+    R.twistBank = [];
+    let guard = 0;
+    while (R.twistBank.length < TWIST_CHOICES && guard++ < 200) {
+        const twist = draw(R, "twists", TWISTS);
+        if (typeof twist === "string" && !R.twistBank.includes(twist)) R.twistBank.push(twist);
+    }
+}
+
+/** Start a new round with R.interviewerId already chosen (or chosen here). */
+function prepareRound(R) {
+    const ids = playerIds(R);
+    if (ids.length === 0) return;
+
+    if (!R.interviewerId || !R.players[R.interviewerId]) {
+        R.interviewerId = ids[0];
+    }
+
+    if (!R.deck) R.deck = {};
+    R.phase = "chooseJob";
+    R.round = (R.round || 0) + 1;
+    R.submissions = {};
+    R.twistsAssigned = {};
+    R.revealed = {};
+    R.currentJob = null;
+    R.stageOrder = [];
+    R.stageIndex = 0;
+    R.currentCandidateId = null;
+    R.twistBank = [];
+
+    R.jobOptions = [];
+    let guard = 0;
+    while (R.jobOptions.length < JOB_CHOICES && guard++ < 200) {
+        const job = draw(R, "jobs", JOBS);
+        if (!R.jobOptions.includes(job)) R.jobOptions.push(job);
+    }
+
+    ids.forEach((id) => {
+        const player = R.players[id];
+        if (id === R.interviewerId) {
+            player.hand = [];
+            return;
+        }
+        const hand = [];
+        let g = 0;
+        while (hand.length < HAND_SIZE && g++ < 200) {
+            const trait = draw(R, "traits", TRAITS);
+            if (!hand.includes(trait)) hand.push(trait);
+        }
+        player.hand = hand;
+    });
+
+    touchRoom(R);
+}
+
+/** Next interviewer in seat order (join order), wrapping around. */
+function nextInterviewerId(R) {
+    const ids = playerIds(R);
+    if (ids.length === 0) return null;
+    const idx = ids.indexOf(R.interviewerId);
+    return ids[(idx + 1) % ids.length];
+}
+
+function startReveal(R) {
+    R.stageOrder = shuffle(Object.keys(R.submissions));
+    R.stageIndex = 0;
+    R.currentCandidateId = R.stageOrder[0] || null;
+    R.revealed = {};
+    R.phase = "reveal";
+    refillTwistChoices(R);
+}
+
+function advanceStage(R) {
+    R.stageIndex++;
+    if (R.stageIndex >= R.stageOrder.length) {
+        R.phase = "judge";
+        R.currentCandidateId = null;
+        R.twistBank = [];
+    } else {
+        R.currentCandidateId = R.stageOrder[R.stageIndex];
+        refillTwistChoices(R);
+    }
+}
+
+function backToLobby(code, R, message) {
+    R.phase = "lobby";
+    R.round = 0;
+    R.interviewerId = null;
+    R.submissions = {};
+    R.twistsAssigned = {};
+    R.revealed = {};
+    R.stageOrder = [];
+    R.stageIndex = 0;
+    R.currentCandidateId = null;
+    R.currentJob = null;
+    R.jobOptions = [];
+    R.twistBank = [];
+    R.matchOver = false;
+    R.matchWinner = null;
+    for (const p of Object.values(R.players)) {
+        p.hand = [];
+        p.score = 0;
+    }
+    if (message) chatSystem.emitSystemMessage(code, message);
+    io.to(code).emit("returnedToLobby", { room: code });
+}
+
+/**
+ * Bring a room back to a valid state after someone was removed.
+ * Handles every phase so a game can never get stuck waiting on a ghost.
+ */
+function reconcileRoom(code, R, removedId, { wasInterviewer, wasHost, removedName }) {
+    const ids = playerIds(R);
+
+    if (wasHost && ids.length) {
+        R.hostId = ids.find((id) => R.players[id].connected !== false) || ids[0];
+        chatSystem.emitSystemMessage(code, `${R.players[R.hostId].name} is now the host.`);
+    }
+
+    if (R.phase === "lobby") return;
+
+    if (ids.length < MIN_PLAYERS) {
+        backToLobby(code, R, "Not enough players left, so the party went back to the lobby.");
         return;
     }
 
-    const wasInterviewer =
-        oldSocketId === R.interviewerId;
+    if (R.matchOver) return;
 
-    const wasOnStage =
-        R.phase === "reveal" &&
-        oldSocketId === R.currentCandidateId;
+    if (wasInterviewer) {
+        // Pass the interviewer role along and restart the round cleanly.
+        R.interviewerId = ids[(R._lastInterviewerSeat ?? 0) % ids.length];
+        R.round = Math.max(0, (R.round || 1) - 1);
+        prepareRound(R);
+        chatSystem.emitSystemMessage(
+            code,
+            `${removedName} was the interviewer, so the round restarted. ${R.players[R.interviewerId].name} is interviewing now.`
+        );
+        return;
+    }
 
-    const who =
-        R.players[oldSocketId]?.name ||
-        fallbackName ||
-        "Player";
+    if (R.phase === "chooseTraits") {
+        const cands = candidateIds(R);
+        if (cands.length > 0 && cands.every((id) => R.submissions[id])) startReveal(R);
+        return;
+    }
 
-    // Remove the player's saved game data.
-    delete R.players[oldSocketId];
-    delete R.submissions?.[oldSocketId];
-    delete R.twistsAssigned?.[oldSocketId];
-    delete R.revealed?.[oldSocketId];
+    if (R.phase === "reveal") {
+        const leavingIndex = (R.stageOrder || []).indexOf(removedId);
+        R.stageOrder = (R.stageOrder || []).filter((id) => id !== removedId && R.players[id]);
+        if (leavingIndex === -1) return;
+        if (leavingIndex < R.stageIndex) {
+            R.stageIndex--;
+        } else if (leavingIndex === R.stageIndex) {
+            // The person on stage left: move on to whoever is next.
+            if (R.stageIndex >= R.stageOrder.length) {
+                R.phase = "judge";
+                R.currentCandidateId = null;
+                R.twistBank = [];
+            } else {
+                R.currentCandidateId = R.stageOrder[R.stageIndex];
+                refillTwistChoices(R);
+            }
+        }
+        if (R.stageOrder.length === 0) {
+            R.phase = "judge";
+            R.currentCandidateId = null;
+        }
+    }
 
-    chatSystem.emitSystemMessage(
-        code,
-        `${who} did not reconnect and left the game.`
-    );
+    if (R.phase === "judge" && Object.keys(R.submissions).length === 0) {
+        R.interviewerId = nextInterviewerId(R);
+        prepareRound(R);
+        chatSystem.emitSystemMessage(code, `No candidates left this round. Round ${R.round} is starting.`);
+    }
+}
 
+/** Remove a player from a room for good (left, kicked by timeout, logged out). */
+function removePlayer(code, socketId, { reason = "left" } = {}) {
+    const R = rooms.get(code);
+    if (!R || !R.players?.[socketId]) return;
 
-    const remainingIds = Object.keys(R.players);
+    const player = R.players[socketId];
+    const name = player.name || "Player";
+    const wasInterviewer = R.phase !== "lobby" && socketId === R.interviewerId;
+    const wasHost = socketId === R.hostId;
+    if (wasInterviewer) R._lastInterviewerSeat = playerIds(R).indexOf(socketId);
 
-    // Delete an empty room.
-    if (remainingIds.length === 0) {
+    if (player.playerId) {
+        const session = playerSessions.get(player.playerId);
+        if (session && session.socketId === socketId) {
+            if (session.disconnectTimer) clearTimeout(session.disconnectTimer);
+            playerSessions.delete(player.playerId);
+        }
+    }
+
+    delete R.players[socketId];
+    delete R.submissions?.[socketId];
+    delete R.twistsAssigned?.[socketId];
+    delete R.revealed?.[socketId];
+    if (R.matchWinner === socketId) R.matchWinner = null;
+
+    const sock = io.sockets.sockets.get(socketId);
+    if (sock) sock.leave(code);
+
+    if (playerIds(R).length === 0) {
         chatSystem.deleteRoomChat(code);
         rooms.delete(code);
         broadcastRoomList();
         return;
     }
 
-    // Transfer host only after reconnect time expires.
-    if (R.hostId === oldSocketId) {
-        R.hostId = remainingIds[0];
+    chatSystem.emitSystemMessage(
+        code,
+        reason === "timeout" ? `${name} didn't come back and was removed.` : `${name} left the party.`
+    );
 
-        chatSystem.emitSystemMessage(
-            code,
-            `${R.players[R.hostId]?.name || "A player"} is the new host.`
-        );
-    }
-
-    R._order = remainingIds;
-
-    // If the interviewer never returned, safely begin another round.
-    if (wasInterviewer) {
-        R.interviewerIndex =
-            (R.interviewerIndex || 0) %
-            remainingIds.length;
-
-        prepareRound(R);
-
-        chatSystem.emitSystemMessage(
-            code,
-            `New round – Interviewer: ${R.players[R.interviewerId]?.name ||
-            "Unknown"
-            }`
-        );
-    }
-
-    // If the current candidate never returned, advance the stage.
-    else if (wasOnStage) {
-        const oldStageOrder = R.stageOrder || [];
-        const leavingIndex =
-            oldStageOrder.indexOf(oldSocketId);
-
-        R.stageOrder = oldStageOrder.filter(
-            id => id !== oldSocketId && R.players[id]
-        );
-
-        if (R.stageOrder.length === 0) {
-            const remainingSubmissions =
-                Object.keys(R.submissions || {});
-
-            R.currentCandidateId = null;
-            R.stageIndex = 0;
-
-            R.phase =
-                remainingSubmissions.length > 0
-                    ? "judge"
-                    : "chooseTraits";
-        } else {
-            R.stageIndex = Math.max(0, leavingIndex);
-
-            if (R.stageIndex >= R.stageOrder.length) {
-                R.phase = "judge";
-                R.currentCandidateId = null;
-            } else {
-                R.currentCandidateId =
-                    R.stageOrder[R.stageIndex];
-
-                refillTwistChoices(R, 3);
-            }
-        }
-    }
+    reconcileRoom(code, R, socketId, { wasInterviewer, wasHost, removedName: name });
 
     touchRoom(R);
-    emitLobby(code);
-
-    if (R.phase !== "lobby") {
-        emitGameState(code);
-    }
-
+    emitRoom(code);
     broadcastRoomList();
 }
-// ---------- utils ----------
-function makeCode() {
-  const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ";
-  let c = "";
-  for (let i = 0; i < 4; i++) c += letters[Math.floor(Math.random() * letters.length)];
-  return rooms.has(c) ? makeCode() : c;
-}
-function shuffle(arr) {
-    for (let i = arr.length - 1; i > 0; i--) {
-        const j = crypto.randomInt(0, i + 1);
-        [arr[i], arr[j]] = [arr[j], arr[i]];
+
+/** Move a player's room entry from one socket id to another. */
+function migratePlayerSocket(R, oldId, newId) {
+    if (!R?.players?.[oldId]) return false;
+    if (oldId === newId) {
+        R.players[newId].connected = true;
+        R.players[newId].socketId = newId;
+        return true;
     }
 
-    return arr;
-}
-
-function baseJobs() {
-  return shuffle([
-    "Firefighter",
-    "Author",
-    "Chef",
-    "Teacher",
-    "Game Designer",
-    "Comedian",
-    "English Professor",
-    "Pilot",
-    "Barista",
-    "Astronaut",
-    "Zookeeper",
-    "Professional Gamer",
-    "AI Ethics Officer",
-    "Cat Cafe Manager",
-    "Middleschool Principal",
-    "Lifeguard",
-    "Wedding Planner",
-    "Food Truck Chef", 
-    // new ones
-    "Fortune Cookie Writer",
-    "Pornstar",
-    "Doctor",
-    "Baker",
-    "Pastry Chef",
-    "Rat Exterminator",
-    "Plumber",
-    "The President",
-    "Governor of California",
-    "Children's Book Author",
-    "Smiling Friend",
-    "Therapist",
-    "Molecular Biologist",
-    "Discord Mod",
-    "1st Grade Teacher",
-    "Dermatologist",
-    "Dentist",
-    "Physical Trainer",
-    "Rocket Scientist",
-    "The Front Man from Squid Games",
-    "MukBanger",
-    "Crime Scene Cleaner",
-    "Private Investigator"
-  ]);
-}
-
-function baseTraits() {
-  return shuffle([
-    "Blue",
-    "Goon Lord",
-    "5’9",
-    "Fat",
-    "Reads 12 words per minute",
-    "Redditor",
-    "Momma’s boy",
-    "Pirate",
-    
-    "63mm Pupillary Distance",
-    "Cross-Eyed",
-    "Really good at Mario Kart",
-
-    "Talks about their Funko Pop Collection",
-    "Takes Pride in their Feet Fetish",
-    "Won 8th grade Spelling Bee",
-    "Doesn’t shut up about Undertale",
-    "Helped their friend move one time",
-    "Collects Rocks",
-    "Has a tick every 5 seconds making them go “cakooo”",
-    "Fakes deep voice",
-    "Has a shiny bald head",
-    "Talks like moist critical",
-    "2nd loser in Mr.Beast’s “Last to take their hand off the Lamborghini” Challenge",
-    "Excel & Word certified",
-    "Has an associates degree",
-    "Is the Boy with Striped Pajamas",
-    "Licensed to chill",
-    "Roger from American Dad",
-    "Catered Rebecca Sugar’s Wedding",
-    "Has an original Steven Universe Crystal Gem OC",
-
-    "If they were green they would die",
-    "Lois Griffin",
-    "Extremely Ripped",
-    "Uncontrollable Gas",
-    "6’3",
-    "Feminist",
-    "Liberal",
-    "Extremely Politically Correct",
-    "Fastest kid in their 5th grade class",
-    "Major in Psychology",
-    "4.0 GPA in Middle School",
-    "Really loves Sonic The Hedgehog",
-    "Blunt",
-    "Always holding in a sneeze",
-    "Extremely strong grip",
-    "Reads Feminist Literature",
-    // keep a few wholesome ones in the mix
-    "Brings snacks",
-    "Certified plant whisperer",
-    "Gives immaculate high-fives",
-    "Parallel parks like a video game speedrun",
-    "Can assemble IKEA without a single spare piece",
-    "Takes everything literally",
-    "Is flexible",
-    "Is in a toxic relationship with their stepdad",
-    "Can only speak in questions",
-    "Is 4 years old",
-    "Only fucks with BBWS",
-    "Fat Bitch Pussy Connossieur",
-    "'Does someone smell that?' (hitting the stanky leg)",
-    "Advocate for Chinese feet binding in 2025",
-    "Supports Eugenics",
-    "Jolly Funny Looking Gummy Bear",
-    "Plays League competitively",
-    "Was Emperor Mao Zedong's Last Dancer",
-    "Certified Munch",
-    "Slimy",
-    "Acts if 9/11 JUST happened",
-    "Bred Gorillas for 4 years",
-    "Just found out Steve Irwin died",
-    "Is convinced Doja Cat is their wife",
-    "Is handicapped but they roll around in a doggy wheelchair",
-    "Talks like Ben Shapiro",
-    "Anti-Vax",
-    "Is in the middle of e-sexing their online partner",
-    "Is currently in an intense text argument with their toxic boyfriend",
-    "Just found out their grandmother died",
-    "Really good at Go Fish",
-    "Has a 2 inch penis but knows how to use it",
-    "Has huge boobs but no ass",
-    "Knows how to change oil in a car",
-    "Unclogs pipes",
-    "Ran a loom business in elementary school",
-    "Has an ex wife named Shannon who took the kids",
-    "Divorced and wife took the kids",
-    "A little Racist",
-    "Knows FNAF lore by heart",
-    "Literally Gargamel from the Smurfs",
-    "Indian Accent",
-    "Filipino Accent",
-    "Japanese Accent",
-    "Is Firelord Ozai",
-    "Packing 8 inches",
-    "Is French",
-    "Supplied low income neighborhoods with crack",
-    "3 inch cock"
-    
-    
-
-    
-  ]);
-}
-
-function baseTwists() {
-  return shuffle([
-    "Emotionally Unavailable",
-    "Registered Sex Offender",
-    "Major in Business",
-    "Schizophrenic",
-    "Watched every single Game Theory FNAF Lore Video",
-    "Secretly just farted right now",
-    "Has Nightvision",
-    "Can only count up to 10",
-    "Extremely overweight",
-    "Traumatic Childhood",
-    "Has watched every single Pewdiepie video ever",
-    "Uncontrollable bladder",
-    "Can smell your fears",
-    "Is secretly Indian",
-    "Doesn’t wash their hands after using the restroom",
-    "Severely addicted to crack",
-    "Methamphetamine Addict",
-    "Is a Bronie",
-    "5’2",
-    "Has a Sonic OC",
-    "63 years old",
-    "Obsessive Compulsive Disorder",
-    "Holding in a fart right now",
-    "Thinks Fanboy and ChumChum is better than The Amazing World of Gumball",
-    "Must rhyme while talking",
-    "Physically Violent",
-    "is a groomer",
-    "Has a foot fetish",
-    "Nose grows longer when they lie",
-    "Cant stop applying chapstick",
-    "Really Sweaty like REALLY Sweaty",
-    "Has a picture of Nicki Minaj in their wallet",
-    "Is really bad at Fortnite",
-    "Is actually a dog",
-    "Just found out about the Holocaust",
-    "Is handicapped",
-    "Swag",
-    "Sleeper activation code 'Garfield' makes them act like a cat",
-    "Part-time Neko Girl",
-    "Very Racist",
-    "Orthodox Catholic",
-     "Streams on Twitch but only gets 3 viewers",
-     "Believes the earth is flat",
-     "Been switching up on the day ones since day one",
-     "Betrayed Jesus at the Last Supper",
-     "Is actually 2 kids in a trench coat",
-     "Plays Valorant",
-     "Does not like Nicki Minaj",
-     "Has dementia"
-
-
-    
-    
-    
-  ]);
-}
-
-// ---------- emits ----------
-function emitLobby(code) {
-  const R = rooms.get(code);
-  if (!R) return; // room gone
-  const players = R.players || {};
-  io.to(code).emit("lobbyState", {
-      players: Object.fromEntries(
-          Object.entries(players).map(([id, p]) => [
-              id,
-              {
-                  name: p?.name ?? "—",
-                  avatar: p?.avatar ?? "bossbaby.png",
-                  score: p?.score ?? 0,
-                  isHost: id === R.hostId
-              }
-          ])
-      ),
-  });
-}
-
-function emitGameState(code, toId = null) {
-    const R = rooms.get(code);
-    if (!R) return;
-
-    const players = R.players || {};
-    const submissions = R.submissions || {};
-    const revealed = R.revealed || {};
-    const twistsAssigned = R.twistsAssigned || {};
-    const jobOptions = R.jobOptions || [];
-    const twistBank = Array.isArray(R.twistBank) ? R.twistBank : [];
-
-    // Public submissions show ONLY revealed traits
-    const pubSubmissions = Object.fromEntries(
-        Object.entries(submissions).map(([pid, s]) => {
-            const revealedForPid = revealed[pid] || [];
-            return [pid, {
-                id: pid,
-                name: players[pid]?.name || "Left",
-                avatar: players[pid]?.avatar || "bossbaby.png",
-                traits: revealedForPid,
-                twist: twistsAssigned[pid] || null,
-                winner: !!s.winner,
-            }];
-        })
-    );
-
-    // Per-stage convenience flags so client can toggle UI instantly
-    const curId = R.currentCandidateId || null;
-    const curRevealedCount = curId ? (revealed[curId] || []).length : 0;
-    const curTwist = curId ? (twistsAssigned[curId] || null) : null;
-    const canAssignTwist = (R.phase === "reveal") && !!curId && curRevealedCount === 3 && !curTwist;
-    const canEndTurn = (R.phase === "reveal") && !!curId && !!curTwist;
-
-    const pub = {
-        // phases: lobby | chooseJob | chooseTraits | reveal | judge
-        phase: R.phase,
-        round: R.round,
-        interviewerId: R.interviewerId,
-        interviewerName: players[R.interviewerId]?.name || "—",
-        currentJob: R.currentJob,
-        submissions: pubSubmissions,
-        players: Object.fromEntries(
-            Object.entries(players).map(([id, p]) => [
-                id,
-                {
-                    name: p?.name ?? "—",
-                    avatar: p?.avatar ?? "bossbaby.png",
-                    score: p?.score ?? 0
-                }
-            ])
-        ),
-
-        leaderboard: Object.entries(players)
-            .map(([id, p]) => ({
-                id,
-                name: p?.name ?? "—",
-                avatar: p?.avatar ?? "bossbaby.png",
-                score: p?.score ?? 0
-            }))
-            .sort((a, b) => b.score - a.score),
-
-
-        // spotlight fields for progressive reveal
-        currentCandidateId: curId,
-        currentCandidateTwist: curTwist, // ensure stage can show twist immediately
-        canAssignTwist,
-        canEndTurn,
-        revealed,
-
-        matchOver: R.matchOver,
-        matchWinner: R.matchWinner,
-        matchWinScore: MATCH_WIN_SCORE,
-    };
-
-    const send = (
-        playerKey,
-        forcedSocketId = null
-    ) => {
-        const player = players[playerKey];
-
-        if (!player) {
-            return;
-        }
-
-        const targetSocketId =
-            forcedSocketId ??
-            player.socketId ??
-            playerKey;
-
-        if (!targetSocketId) {
-            return;
-        }
-
-        const isInterviewer =
-            playerKey === R.interviewerId;
-
-        const isCurrent =
-            playerKey === curId;
-
-      
-
-
-
-
-        io.to(targetSocketId).emit("gameState", {
-            ...pub,
-
-            // Keep the room's player key here because the rest
-            // of the game state uses it for candidate/interviewer IDs.
-            myId: playerKey,
-
-            isInterviewer,
-
-            jobOptions:
-                (
-                    isInterviewer &&
-                    R.phase === "chooseJob"
-                )
-                    ? jobOptions
-                    : undefined,
-
-            twistBank:
-                isInterviewer
-                    ? twistBank
-                    : [],
-
-            hand:
-                (
-                    R.phase === "chooseTraits" &&
-                    !isInterviewer
-                )
-                    ? (player.hand || [])
-                    : [],
-
-            myAllTraits:
-                isCurrent
-                    ? (
-                        submissions[playerKey]
-                            ?.traits || []
-                    )
-                    : undefined,
-
-            submitted:
-                !!submissions[playerKey],
-        });
-    };
-
-    if (toId) {
-        // toId may be either the player key or current socket ID.
-        const matchingEntry =
-            Object.entries(players).find(
-                ([playerKey, player]) =>
-                    playerKey === toId ||
-                    player?.socketId === toId
-            );
-
-        if (matchingEntry) {
-            const [playerKey, player] =
-                matchingEntry;
-
-            send(
-                playerKey,
-                player?.socketId || toId
-            );
-        }
-    } else {
-        Object.entries(players).forEach(
-            ([playerKey, player]) => {
-                if (player?.connected === false) {
-                    return;
-                }
-
-                send(
-                    playerKey,
-                    player?.socketId
-                );
-            }
-        );
+    // Rebuild players in the same order so seating (and interviewer rotation) is preserved.
+    const rebuilt = {};
+    for (const [id, p] of Object.entries(R.players)) {
+        if (id === oldId) rebuilt[newId] = { ...p, socketId: newId, connected: true };
+        else rebuilt[id] = p;
     }
-}
+    R.players = rebuilt;
 
+    moveObjectKey(R.submissions, oldId, newId);
+    moveObjectKey(R.twistsAssigned, oldId, newId);
+    moveObjectKey(R.revealed, oldId, newId);
 
-// ---------- round prep ----------
-
-function refillTwistChoices(R, amount = 3) {
-    if (!R || !R.deck) return;
-
-    R.twistBank = [];
-
-    while (R.twistBank.length < amount) {
-        if (!Array.isArray(R.deck.twists) || R.deck.twists.length === 0) {
-            R.deck.twists = baseTwists();
-        }
-
-        const twist = R.deck.twists.pop();
-
-        if (
-            typeof twist === "string" &&
-            !R.twistBank.includes(twist)
-        ) {
-            R.twistBank.push(twist);
-        }
+    for (const key of ["hostId", "interviewerId", "currentCandidateId", "matchWinner"]) {
+        if (R[key] === oldId) R[key] = newId;
     }
+    R.stageOrder = replaceId(R.stageOrder, oldId, newId);
+    return true;
 }
 
+// ---------------------------------------------------------------------------
+// Cleanup
+// ---------------------------------------------------------------------------
 
-function prepareRound(R) {
-    const ids = Object.keys(R.players).filter(
-        id => R.players[id]
-    );
-  if (ids.length === 0) return;
-
-  // seating/order (join order)
-  R._order = ids.slice();
-
-  // rotate interviewer
-  if (R.interviewerIndex == null) R.interviewerIndex = 0;
-  R.interviewerId = R._order[R.interviewerIndex % R._order.length];
-
-    R.phase = "chooseJob";
-
-    if (R.round === 0) {
-
-        R.matchOver = false;
-        R.matchWinner = null;
-
-    }
-
-
-  R.round = (R.round || 0) + 1;
-  R.submissions = {};
-  R.twistsAssigned = {};
-  R.currentJob = null;
-
-  // progressive reveal state
-  R.stageOrder = [];      // array of candidate ids (excludes interviewer)
-  R.stageIndex = 0;       // index into stageOrder
-  R.currentCandidateId = null;
-  R.revealed = {};        // { [pid]: [revealedTrait, ...] }
-
-  // build decks
-  R.deck = {
-    jobs: baseJobs(),
-    traits: baseTraits(),
-    twists: baseTwists(),
-  };
-
-  // interviewer sees 5 job options
-  R.jobOptions = [];
-  for (let i = 0; i < 5 && R.deck.jobs.length; i++) R.jobOptions.push(R.deck.jobs.pop());
-
-    // Give the interviewer 3 randomized twist choices.
-    refillTwistChoices(R, 3);
-
-
-  // deal 6 traits to each candidate (interviewer gets none)
-    // deal 6 traits to each candidate (interviewer gets none)
-    ids.forEach((id) => {
-
-        const player = R.players[id];
-
-        if (!player) return;
-
-        if (id === R.interviewerId) {
-
-            player.hand = [];
-
-        } else {
-
-            const hand = [];
-
-            for (let i = 0; i < 6; i++) {
-
-                if (R.deck.traits.length === 0) {
-                    R.deck.traits = baseTraits();
-                }
-
-                hand.push(R.deck.traits.pop());
-
-            }
-
-            player.hand = hand;
-
-        }
-
-    });
-
-  touchRoom(R);
-}
-
-// ---------- room directory ----------
-function getRoomList() {
-  const list = [];
-  for (const [code, R] of rooms.entries()) {
-    if (R.isPrivate) continue;
-    list.push({
-      code,
-      players: Object.keys(R.players).length,
-      phase: R.phase || "lobby",
-      round: R.round || 0,
-      createdAt: R.createdAt,
-    });
-  }
-  return list.sort((a, b) => b.createdAt - a.createdAt).slice(0, ROOM_LIST_LIMIT);
-}
-function broadcastRoomList() {
-  io.emit("roomList", getRoomList());
-}
-
-// ---------- cleanup ----------
 setInterval(() => {
-  const t = now();
-  for (const [code, R] of rooms.entries()) {
-    const empty = Object.keys(R.players).length === 0;
-    const idle = (t - (R.lastActivityAt || R.createdAt)) > ROOM_IDLE_MS;
-      if (empty || idle) {
-          for (const player of Object.values(R.players || {})) {
-              const playerId = player?.playerId;
+    const t = now();
+    let changed = false;
+    for (const [code, R] of rooms.entries()) {
+        const empty = playerIds(R).length === 0;
+        const idle = t - (R.lastActivityAt || R.createdAt) > ROOM_IDLE_MS;
+        if (!empty && !idle) continue;
 
-              if (!playerId) continue;
-
-              const session = playerSessions.get(playerId);
-
-              if (session?.disconnectTimer) {
-                  clearTimeout(session.disconnectTimer);
-              }
-
-              playerSessions.delete(playerId);
-          }
-
-          chatSystem.deleteRoomChat(code);
-          rooms.delete(code);
-      }
-  }
-  broadcastRoomList();
+        for (const [sid, player] of Object.entries(R.players || {})) {
+            const session = player?.playerId && playerSessions.get(player.playerId);
+            if (session?.socketId === sid) {
+                if (session.disconnectTimer) clearTimeout(session.disconnectTimer);
+                playerSessions.delete(player.playerId);
+            }
+            const sock = io.sockets.sockets.get(sid);
+            if (sock) {
+                sock.leave(code);
+                sock.emit("roomClosed", { message: "This party closed after being idle for a while." });
+            }
+        }
+        chatSystem.deleteRoomChat(code);
+        rooms.delete(code);
+        changed = true;
+    }
+    for (const [k, t2] of lastTomatoAt) if (t - t2 > 60 * 1000) lastTomatoAt.delete(k);
+    if (changed) broadcastRoomList();
 }, 60 * 1000);
 
-// ---------- sockets ----------
+setInterval(async () => {
+    try {
+        await pool.query("DELETE FROM login_tokens WHERE expires_at <= EXTRACT(EPOCH FROM NOW()) * 1000");
+    } catch (err) {
+        console.error("Failed cleaning expired login tokens:", err.message);
+    }
+}, 60 * 60 * 1000);
+
+// ---------------------------------------------------------------------------
+// Socket handlers
+// ---------------------------------------------------------------------------
+
 io.on("connection", (socket) => {
+    socket.data.accountId = null;
     socket.data.accountUsername = null;
-    socket.data.gameName = null;
-   
     socket.data.authenticated = false;
 
-    chatSystem.registerSocket(socket);
+    /**
+     * Register a handler that can never crash the process.
+     * A thrown error in a raw Socket.IO handler takes the whole server down.
+     */
+    function on(event, handler) {
+        socket.on(event, async (...args) => {
+            try {
+                await handler(...args);
+            } catch (error) {
+                console.error(`Error handling "${event}":`, error);
+                socket.emit("gameError", "Something went wrong. Please try again.");
+            }
+        });
+    }
 
+    chatSystem.registerSocket(socket, on);
+
+    function obj(payload) {
+        return payload && typeof payload === "object" ? payload : {};
+    }
+
+    function getMyRoom() {
+        for (const r of socket.rooms) if (rooms.has(r)) return r;
+        return null;
+    }
+
+    function myRoomState() {
+        const code = getMyRoom();
+        const R = code ? rooms.get(code) : null;
+        if (!R || !R.players[socket.id]) return { code: null, R: null };
+        return { code, R };
+    }
+
+    function leaveAnyRoom() {
+        const code = getMyRoom();
+        if (code) removePlayer(code, socket.id, { reason: "left" });
+        for (const r of [...socket.rooms]) if (rooms.has(r)) socket.leave(r);
+    }
 
     async function attachAccount(account, token) {
         socket.data.accountId = account.id;
-        socket.data.playerId = account.id;
-        socket.data.accountUsername =
-            account.username;
-
+        socket.data.accountUsername = account.username;
         socket.data.authenticated = true;
 
         socket.emit("accountAuthenticated", {
             username: account.username,
+            accountId: account.id,
             token
         });
 
         const session = playerSessions.get(account.id);
-
-        if (!session) {
-            return;
-        }
+        if (!session) return;
 
         const R = rooms.get(session.roomCode);
-
-        if (!R) {
-            if (session.disconnectTimer) {
-                clearTimeout(session.disconnectTimer);
-            }
-
-            playerSessions.delete(account.id);
-            return;
-        }
-
-        const oldSocketId = session.socketId;
-
-        if (!R.players?.[oldSocketId]) {
+        if (!R || !R.players?.[session.socketId]) {
+            if (session.disconnectTimer) clearTimeout(session.disconnectTimer);
             playerSessions.delete(account.id);
             return;
         }
@@ -1011,425 +722,133 @@ io.on("connection", (socket) => {
             session.disconnectTimer = null;
         }
 
-        const migrated = migratePlayerSocket(
-            R,
-            oldSocketId,
-            socket.id
-        );
+        const oldSocketId = session.socketId;
+        const wasOffline = R.players[oldSocketId].connected === false;
 
-        if (!migrated) {
-            playerSessions.delete(account.id);
-            return;
+        // Same account open in another tab: that tab gets bumped out of the room.
+        if (oldSocketId !== socket.id) {
+            const oldSocket = io.sockets.sockets.get(oldSocketId);
+            if (oldSocket) {
+                oldSocket.leave(session.roomCode);
+                oldSocket.emit("sessionReplaced");
+            }
         }
 
+        migratePlayerSocket(R, oldSocketId, socket.id);
         session.socketId = socket.id;
-
-        R.players[socket.id].playerId =
-            account.id;
-
-        socket.data.gameName =
-            R.players[socket.id]?.name ?? null;
-
         socket.join(session.roomCode);
-
         touchRoom(R);
 
         socket.emit("reconnectedToRoom", {
             room: session.roomCode,
             isHost: R.hostId === socket.id,
             phase: R.phase,
-            name: R.players[socket.id]?.name ?? "Player"
+            name: R.players[socket.id].name,
+            avatar: R.players[socket.id].avatar
         });
 
-        emitLobby(session.roomCode);
+        if (wasOffline) chatSystem.emitSystemMessage(session.roomCode, `${R.players[socket.id].name} is back!`);
 
-        if (R.phase !== "lobby") {
-            emitGameState(
-                session.roomCode,
-                socket.id
-            );
-        }
-
+        emitRoom(session.roomCode);
         broadcastRoomList();
     }
 
+    // ----- accounts -----
 
-
-    socket.on(
-        "registerAccount",
-        async ({ username, password } = {}) => {
-            try {
-                const account =
-                    await registerAccount(
-                        username,
-                        password
-                    );
-
-                const token =
-                    await createLoginToken(account.id);
-
-                await attachAccount(account, token);
-            } catch (error) {
-                console.error("Registration error:", error);
-
-                socket.emit(
-                    "accountError",
-                    error.message ||
-                    "Could not create account."
-                );
-            }
-        }
-    );
-
-    socket.on(
-        "loginAccount",
-        async ({ username, password } = {}) => {
-            try {
-                const account =
-                    await loginAccount(
-                        username,
-                        password
-                    );
-
-                const token =
-                    await createLoginToken(account.id);
-
-                await attachAccount(account, token);
-            } catch (error) {
-                console.error("Login error:", error);
-
-                socket.emit(
-                    "accountError",
-                    error.message ||
-                    "Could not log in."
-                );
-            }
-        }
-    );
-
-    socket.on(
-        "authenticateToken",
-        async ({ token } = {}) => {
-            try {
-                const account =
-                    await accountFromToken(token);
-
-                if (!account) {
-                    socket.emit("accountTokenInvalid");
-                    return;
-                }
-
-                await attachAccount(account, token);
-            } catch (error) {
-                console.error(
-                    "Token authentication error:",
-                    error
-                );
-
-                socket.emit("accountTokenInvalid");
-            }
-        }
-    );
-
-    socket.on(
-        "logoutAccount",
-        async ({ token } = {}) => {
-            try {
-                await deleteLoginToken(token);
-
-                if (socket.data.playerId) {
-                    playerSessions.delete(socket.data.playerId);
-                }
-            } catch (error) {
-                console.error("Logout error:", error);
-            }
-
-            socket.data.accountId = null;
-            socket.data.playerId = null;
-            socket.data.accountUsername = null;
-            socket.data.gameName = null;
-            socket.data.authenticated = false;
-
-            socket.emit("accountLoggedOut");
-        }
-    );
-
-
-  // send initial room list so lobby has content immediately
-  socket.emit("roomList", getRoomList());
-
-  function leaveOtherGameRooms() {
-    for (const r of socket.rooms) {
-      if (rooms.has(r)) socket.leave(r);
-    }
-  }
-  function getMyRoom() {
-    return [...socket.rooms].find((r) => rooms.has(r));
-  }
-  
-  // create room
-    socket.on("createRoom", (payload = {}) => {
-
-
-        if (
-            !socket.data.authenticated ||
-            !socket.data.accountId
-        ) {
-
-            socket.emit(
-                "createError",
-                "Log in before creating a room."
-            );
+    on("registerAccount", async (payload) => {
+        const { username, password } = obj(payload);
+        if (tooSoon(lastActionAt, "auth:" + socket.id, 800)) {
+            socket.emit("accountError", "Please wait a moment and try again.");
             return;
         }
+        try {
+            const account = await registerAccount(username, password);
+            const token = await createLoginToken(account.id);
+            await attachAccount(account, token);
+        } catch (error) {
+            socket.emit("accountError", error.publicMessage || error.message || "Could not create account.");
+        }
+    });
 
+    on("loginAccount", async (payload) => {
+        const { username, password } = obj(payload);
+        if (tooSoon(lastActionAt, "auth:" + socket.id, 800)) {
+            socket.emit("accountError", "Please wait a moment and try again.");
+            return;
+        }
+        try {
+            const account = await loginAccount(username, password);
+            const token = await createLoginToken(account.id);
+            await attachAccount(account, token);
+        } catch (error) {
+            socket.emit("accountError", error.publicMessage || error.message || "Could not log in.");
+        }
+    });
 
-        const displayName =
-            cleanGameName(payload.displayName);
+    on("authenticateToken", async (payload) => {
+        const { token } = obj(payload);
+        let account = null;
+        try {
+            account = await accountFromToken(token);
+        } catch (error) {
+            console.error("Token authentication error:", error.message);
+        }
+        if (!account) {
+            socket.emit("accountTokenInvalid");
+            return;
+        }
+        await attachAccount(account, token);
+    });
 
+    on("logoutAccount", async (payload) => {
+        const { token } = obj(payload);
+        leaveAnyRoom();
+        try {
+            if (typeof token === "string") await deleteLoginToken(token);
+        } catch (error) {
+            console.error("Logout error:", error.message);
+        }
+        socket.data.accountId = null;
+        socket.data.accountUsername = null;
+        socket.data.authenticated = false;
+        socket.emit("accountLoggedOut");
+    });
 
-        const avatar =
-            cleanAvatar(payload.avatar);
+    // ----- rooms -----
 
+    socket.emit("roomList", getRoomList());
 
+    function prepareEntry(payload, errorEvent) {
+        if (!socket.data.authenticated || !socket.data.accountId) {
+            socket.emit(errorEvent, "Log in first.");
+            return null;
+        }
+        const displayName = cleanGameName(payload.displayName);
         if (!displayName) {
-            socket.emit(
-                "createError",
-                "Choose a valid game name with 1–24 characters."
-            );
-
-            return;
+            socket.emit(errorEvent, `Pick a game name (1–${MAX_NAME_LEN} characters).`);
+            return null;
         }
-
-        socket.data.gameName =
-            displayName;
-
-        if (!socket.data.playerId) {
-            socket.emit(
-                "createError",
-                "Player session is still loading. Try again."
-            );
-            return;
-        }
-
-        const existingSession =
-            playerSessions.get(socket.data.playerId);
-
-        if (existingSession) {
-
-            const existingRoom =
-                rooms.get(existingSession.roomCode);
-
-            if (!existingRoom) {
-
-                playerSessions.delete(socket.data.playerId);
-
-            } else {
-
-                socket.emit(
-                    "joinError",
-                    "You are already connected to a room."
-                );
-
-                return;
+        const existing = playerSessions.get(socket.data.accountId);
+        if (existing) {
+            const existingRoom = rooms.get(existing.roomCode);
+            if (existingRoom?.players?.[existing.socketId]) {
+                if (existing.socketId === socket.id) {
+                    socket.emit(errorEvent, "You're already in a party. Leave it first.");
+                    return null;
+                }
+                // A stale entry from another tab/device: take it over cleanly.
+                removePlayer(existing.roomCode, existing.socketId, { reason: "left" });
             }
-
+            playerSessions.delete(socket.data.accountId);
         }
-
-
-    if (tooSoon(lastCreateJoinAt, socket.id, CREATE_JOIN_COOLDOWN_MS)) {
-      socket.emit("createError", "Slow down a bit before creating again.");
-      return;
-    }
-    if (rooms.size >= MAX_ROOMS) {
-      socket.emit("createError", "Room capacity reached. Try again later.");
-      return;
+        if (tooSoon(lastCreateJoinAt, socket.id, CREATE_JOIN_COOLDOWN_MS)) {
+            socket.emit(errorEvent, "Slow down a sec and try again.");
+            return null;
+        }
+        return { displayName, avatar: cleanAvatar(payload.avatar) };
     }
 
-    const isPrivate = !!payload.isPrivate;
-    const passRaw = String(payload.passcode || "").trim();
-
-    if (isPrivate && passRaw.length < 2) {
-      socket.emit("createError", "Private rooms need a passcode (min 2 chars).");
-      return;
-    }
-
-    leaveOtherGameRooms();
-
-    const room = makeCode();
-    const passHash = isPrivate ? hashPass(passRaw) : null;
-
-    const R = {
-      hostId: socket.id,
-        players: {
-            [socket.id]: {
-                name: displayName,
-                avatar,
-                hand: [],
-                score: 0,
-                socketId: socket.id,
-                connected: true,
-                playerId: socket.data.playerId
-            }
-        },
-      isPrivate,
-      passHash,
-      createdAt: now(),
-        lastActivityAt: now(),
-
-        chatMessages: [],
-
-
-      // game state
-      phase: "lobby",
-      round: 0,
-      _order: null,
-      interviewerIndex: null,
-      interviewerId: null,
-      submissions: {},
-      twistsAssigned: {},
-      jobOptions: [],
-      twistBank: [],
-      currentJob: null,
-      deck: { jobs: [], traits: [], twists: [] },
-
-      // progressive reveal fields initial (not used in lobby)
-      stageOrder: [],
-      stageIndex: 0,
-      currentCandidateId: null,
-        revealed: {},
-
-        // Match
-        matchOver: false,
-        matchWinner: null,
-
-
-    };
-
-    rooms.set(room, R);
-        socket.join(room);
-
-        playerSessions.set(
-            socket.data.playerId,
-            {
-                roomCode: room,
-                socketId: socket.id,
-                disconnectTimer: null
-            }
-        );
-        socket.emit("roomCreated", {
-            room
-        });
-
-        chatSystem.emitSystemMessage(
-            room,
-            `${displayName} created the party.`
-        );
-
-        emitLobby(room);
-        broadcastRoomList();
-  });
-
-  // join room
-    socket.on("joinRoom", (payload) => {
-
-
-        if (
-            !socket.data.authenticated ||
-            !socket.data.accountId
-        ) {
-            socket.emit(
-                "joinError",
-                "Log in before joining a room."
-            );
-            return;
-        }
-
-
-        const displayName =
-            cleanGameName(payload?.displayName);
-
-
-        const avatar =
-            cleanAvatar(payload.avatar);
-
-
-        if (!displayName) {
-            socket.emit(
-                "joinError",
-                "Choose a valid game name with 1–24 characters."
-            );
-
-            return;
-        }
-
-        socket.data.gameName =
-            displayName;
-
-        if (!socket.data.playerId) {
-            socket.emit(
-                "joinError",
-                "Player session is still loading. Try again."
-            );
-            return;
-        }
-
-        const existingSession =
-            playerSessions.get(socket.data.playerId);
-
-        if (existingSession) {
-
-            const existingRoom =
-                rooms.get(existingSession.roomCode);
-
-            if (!existingRoom) {
-
-                playerSessions.delete(socket.data.playerId);
-
-            } else {
-
-                socket.emit(
-                    "joinError",
-                    "You are already connected to a room."
-                );
-
-                return;
-            }
-
-        }
-
-    if (tooSoon(lastCreateJoinAt, socket.id, CREATE_JOIN_COOLDOWN_MS)) {
-      socket.emit("joinError", "Slow down a bit before joining again.");
-      return;
-    }
-        const roomCode = esc(
-            String(payload?.room || "")
-                .trim()
-                .toUpperCase()
-        );
-
-        const passRaw = String(payload?.passcode || "").trim();
-
-        if (!/^[A-Z]{4}$/.test(roomCode)) {
-            socket.emit("joinError", "Room codes must contain exactly 4 letters.");
-            return;
-        }
-
-        const R = rooms.get(roomCode);
-
-
-    if (!R) return socket.emit("joinError", "Room not found.");
-    if (R.isPrivate) {
-      const ok = hashPass(passRaw) === R.passHash;
-      if (!ok) return socket.emit("joinError", "Wrong passcode.");
-    }
-    if (R.phase !== "lobby") return socket.emit("joinError", "That game already started.");
-    if (Object.keys(R.players).length >= MAX_PLAYERS_PER_ROOM) {
-      return socket.emit("joinError", "Room is full.");
-    }
-
-        leaveOtherGameRooms();
-
+    function addPlayer(code, R, { displayName, avatar }) {
         R.players[socket.id] = {
             name: displayName,
             avatar,
@@ -1437,788 +856,440 @@ io.on("connection", (socket) => {
             score: 0,
             socketId: socket.id,
             connected: true,
-            playerId: socket.data.playerId
+            playerId: socket.data.accountId
         };
-
-        R._order = Object.keys(R.players);
-        touchRoom(R);
-
-        socket.join(roomCode);
-
-        playerSessions.set(
-            socket.data.playerId,
-            {
-                roomCode,
-                socketId: socket.id,
-                disconnectTimer: null
-            }
-        );
-
-        socket.emit("joined", {
-            room: roomCode,
-            isHost: socket.id === R.hostId
+        socket.join(code);
+        playerSessions.set(socket.data.accountId, {
+            roomCode: code,
+            socketId: socket.id,
+            disconnectTimer: null
         });
-
-        chatSystem.emitSystemMessage(
-            roomCode,
-            `${displayName} joined the party.`
-        );
-
-        emitLobby(roomCode);
-        broadcastRoomList();
-
-
-       
-  });
-
-  // list rooms
-  socket.on("listRooms", () => {
-    if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
-    socket.emit("roomList", getRoomList());
-  });
-
-  // start game (host only)
-    socket.on("startGame", () => {
-
-        console.log("START GAME CLICKED");
-
-        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) {
-            console.log("Cooldown");
-            return;
-        }
-
-        const room = getMyRoom();
-
-        console.log("Room:", room);
-
-        const R = rooms.get(room);
-
-        if (!R) {
-            console.log("Room doesn't exist");
-            return;
-        }
-
-        if (R.hostId !== socket.id) {
-            console.log("Not host");
-            return;
-        }
-
-        if (R.phase !== "lobby") {
-            console.log("Wrong phase:", R.phase);
-            return;
-        }
-
-        console.log("Players:", Object.keys(R.players).length);
-
-        if (Object.keys(R.players).length < 2) {
-            socket.emit(
-                "createError",
-                "Need at least 2 players."
-            );
-            return;
-        }
-
-        R.interviewerIndex = 0;
-        R._order = Object.keys(R.players);
-
-        prepareRound(R);
-
-        emitGameState(room);
-
-        broadcastRoomList();
-    });
-
-  // interviewer chooses job
-  socket.on("pickJob", (job) => {
-    if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
-    const room = getMyRoom();
-    const R = rooms.get(room);
-    if (!R || socket.id !== R.interviewerId || R.phase !== "chooseJob") return;
-    if (typeof job !== "string" || !R.jobOptions.includes(job)) return;
-    R.currentJob = job;
-    R.phase = "chooseTraits";
-    // prevent double-pick shenanigans
-    R.jobOptions = [];
-    touchRoom(R);
-    emitGameState(room);
-  });
-
-  // candidate submits 3 traits (locked, still hidden from others)
-  socket.on("submitTraits", (picks) => {
-    if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
-    const room = getMyRoom();
-    const R = rooms.get(room);
-      if (!R || R.phase !== "chooseTraits") return;
-
-      if (socket.id === R.interviewerId) {
-          socket.emit("gameError", "The interviewer does not choose candidate traits.");
-          return;
-      }
-
-      if (R.submissions[socket.id]) {
-          socket.emit("gameError", "You already submitted your traits.");
-          return;
-      }
-
-    if (!Array.isArray(picks) || picks.length !== 3) return;
-    const unique = new Set(picks);
-    if (unique.size !== 3) return;
-    if (!picks.every((t) => typeof t === "string")) return;
-
-      const player = R.players[socket.id];
-
-      if (!player) {
-          socket.emit("gameError", "Player not found.");
-          return;
-      }
-
-      const hand = player.hand || [];
-
-
-    if (!picks.every((t) => hand.includes(t))) return;
-
-    // remove from hand to lock
-      player.hand = hand.filter((c) => !picks.includes(c));
-    R.submissions[socket.id] = { traits: picks, winner: false };
-
-    // when all candidates submit, move on to REVEAL (spotlight) phase
-    const candidates = Object.keys(R.players).filter((id) => id !== R.interviewerId);
-    const allIn = candidates.every((id) => !!R.submissions[id]);
-    if (candidates.length >= 1 && allIn) {
-        R.stageOrder = shuffle(candidates.slice());
-      R.stageIndex = 0;
-      R.currentCandidateId = R.stageOrder[0] || null;
-      R.revealed = {};
-      R.phase = "reveal";
-    }
-    touchRoom(R);
-    emitGameState(room);
-  });
-
-  // progressive reveal: on-stage candidate reveals one of their locked traits
-  socket.on("revealTrait", (trait) => {
-    if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
-    const room = getMyRoom();
-    const R = rooms.get(room);
-    if (!R || R.phase !== "reveal") return;
-
-      const pid = socket.id;
-
-      if (!R.players[pid]) {
-          return;
-      }
-
-      if (pid !== R.currentCandidateId) {
-          return;
-      }
-
-      const sub = R.submissions[pid];
-
-      if (!sub) {
-          return;
-      }
-
-
-    if (typeof trait !== "string") return;
-
-    const myTraits = sub.traits || [];
-    if (!myTraits.includes(trait)) return; // must be one of the locked 3
-
-    const already = R.revealed[pid] || (R.revealed[pid] = []);
-    if (already.includes(trait)) return;   // cannot reveal same trait twice
-    if (already.length >= 3) return;       // already fully revealed
-
-    already.push(trait);
-    touchRoom(R);
-    emitGameState(room);
-  });
-
-  // interviewer assigns one twist — in reveal phase, only to current candidate and only after 3 reveals
-    socket.on("assignTwist", ({ targetId, twist } = {}) => {
-        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) {
-            return;
-        }
-
-        const room = getMyRoom();
-        const R = rooms.get(room);
-
-        if (!R) {
-            socket.emit("gameError", "Room not found.");
-            return;
-        }
-
-        if (socket.id !== R.interviewerId) {
-            socket.emit("gameError", "Only the interviewer can assign a twist.");
-            return;
-        }
-
-        if (R.phase !== "reveal") {
-            socket.emit(
-                "gameError",
-                "Twists can only be assigned during the reveal phase."
-            );
-            return;
-        }
-
-        if (targetId !== R.currentCandidateId) {
-            socket.emit("gameError", "That candidate is not currently on stage.");
-            return;
-        }
-
-        if (!R.submissions[targetId]) {
-            socket.emit("gameError", "Candidate submission could not be found.");
-            return;
-        }
-
-        if (
-            typeof twist !== "string" ||
-            !R.twistBank.includes(twist)
-        ) {
-            socket.emit("gameError", "Please select one of the available twists.");
-            return;
-        }
-
-        const revealedTraits = R.revealed[targetId] || [];
-
-        if (revealedTraits.length !== 3) {
-            socket.emit(
-                "gameError",
-                "The candidate must reveal all 3 traits before receiving a twist."
-            );
-            return;
-        }
-
-        if (R.twistsAssigned[targetId]) {
-            socket.emit("gameError", "This candidate already has a twist.");
-            return;
-        }
-
-        R.twistsAssigned[targetId] = twist;
-
-        // The current three choices should disappear after selection.
-        R.twistBank = [];
-
         touchRoom(R);
-
-        // Resend individualized state to every connected player.
-        emitGameState(room);
-        emitLobby(room);
-    });
-  // interviewer ends the current candidate's turn (only after twist assigned)
-  socket.on("endTurn", () => {
-    if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
-    const room = getMyRoom();
-    const R = rooms.get(room);
-    if (!R || R.phase !== "reveal") return;
-    if (socket.id !== R.interviewerId) return;
-      const pid = R.currentCandidateId;
-
-     
-
-      if (!pid) {
-          socket.emit(
-              "gameError",
-              "There is no candidate currently on stage."
-          );
-          return;
-      }
-
-      if (!R.players?.[pid]) {
-          socket.emit(
-              "gameError",
-              "The current candidate is no longer in the room."
-          );
-          return;
-      }
-
-      if (!R.submissions?.[pid]) {
-          socket.emit(
-              "gameError",
-              "The current candidate's submission no longer exists."
-          );
-          return;
-      }
-
-      if (!R.twistsAssigned?.[pid]) {
-          socket.emit(
-              "gameError",
-              "Assign a twist before ending the candidate's turn."
-          );
-          return;
-      }
-
- 
-
-    R.stageIndex++;
-    if (R.stageIndex >= R.stageOrder.length) {
-      // all candidates done — move to judge
-      R.phase = "judge";
-      R.currentCandidateId = null;
-    } else {
-        R.currentCandidateId = R.stageOrder[R.stageIndex];
-
-        refillTwistChoices(R, 3);
     }
 
-    touchRoom(R);
-    emitGameState(room);
-  });
+    on("createRoom", (payload) => {
+        payload = obj(payload);
+        const entry = prepareEntry(payload, "createError");
+        if (!entry) return;
 
-  // interviewer picks winner
-  socket.on("selectWinner", (winnerId) => {
-    if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
-    const room = getMyRoom();
-    const R = rooms.get(room);
-    if (!R || socket.id !== R.interviewerId || R.phase !== "judge") return;
-    if (typeof winnerId !== "string" || !R.submissions[winnerId]) return;
-
-      const winnerAlreadySelected = Object.values(R.submissions).some(
-          submission => submission.winner
-      );
-
-      if (winnerAlreadySelected) {
-          socket.emit("gameError", "A winner has already been selected.");
-          return;
-      }
-
-      R.submissions[winnerId].winner = true;
-
-      if (R.players[winnerId]) {
-
-          R.players[winnerId].score++;
-
-          if (R.players[winnerId].score >= MATCH_WIN_SCORE) {
-
-              R.matchOver = true;
-              R.matchWinner = winnerId;
-
-          }
-
-      }
-
-    touchRoom(R);
-    emitGameState(room);
-      chatSystem.emitAnnouncement(
-          room,
-          `${R.players[winnerId]?.name || "Someone"} wins the round!`
-      );
-  });
-
-  // next round (interviewer only)
-    socket.on("nextRound", () => {
-        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
-
-        const room = getMyRoom();
-        const R = rooms.get(room);
-
-        if (!R || socket.id !== R.interviewerId) return;
-        if (R.phase !== "judge") return;
-
-        const winnerSelected = Object.values(R.submissions || {}).some(
-            submission => submission.winner
-        );
-
-        if (!winnerSelected) {
-            socket.emit(
-                "gameError",
-                "Choose a winner before starting the next round."
-            );
+        if (rooms.size >= MAX_ROOMS) {
+            socket.emit("createError", "The server is full right now. Try again in a bit.");
             return;
         }
 
-        const playerIds = Object.keys(R.players);
-
-        if (playerIds.length < 2) {
-            socket.emit(
-                "gameError",
-                "At least 2 players are required to continue."
-            );
+        const isPrivate = !!payload.isPrivate;
+        const passRaw = String(payload.passcode ?? "").trim().slice(0, 32);
+        if (isPrivate && passRaw.length < 2) {
+            socket.emit("createError", "Private parties need a passcode (at least 2 characters).");
             return;
         }
 
-        const currentInterviewerId = R.interviewerId;
-
-        const possibleInterviewers = playerIds.filter(
-            id => id !== currentInterviewerId
-        );
-
-        const nextInterviewerId =
-            possibleInterviewers[
-            crypto.randomInt(0, possibleInterviewers.length)
-            ];
-
-        R.interviewerIndex = playerIds.indexOf(nextInterviewerId);
-
-        if (R.matchOver) {
-
-            emitGameState(room);
-
+        leaveAnyRoom();
+        const code = makeCode();
+        if (!code) {
+            socket.emit("createError", "Couldn't make a room code. Try again.");
             return;
-
         }
 
-        prepareRound(R);
+        const R = {
+            hostId: socket.id,
+            players: {},
+            isPrivate,
+            passHash: isPrivate ? hashPass(passRaw.toUpperCase()) : null,
+            createdAt: now(),
+            lastActivityAt: now(),
+            chatMessages: [],
+            phase: "lobby",
+            round: 0,
+            interviewerId: null,
+            submissions: {},
+            twistsAssigned: {},
+            revealed: {},
+            jobOptions: [],
+            twistBank: [],
+            currentJob: null,
+            deck: {},
+            stageOrder: [],
+            stageIndex: 0,
+            currentCandidateId: null,
+            matchOver: false,
+            matchWinner: null
+        };
+        rooms.set(code, R);
+        addPlayer(code, R, entry);
 
-        chatSystem.emitSystemMessage(
-            room,
-            `Round ${R.round} – Interviewer: ${R.players[R.interviewerId]?.name ||
-            "Unknown"
-            }`
-        );
-
-        emitGameState(room);
+        socket.emit("roomCreated", { room: code, isPrivate });
+        chatSystem.emitSystemMessage(code, `${entry.displayName} started the party.`);
+        emitLobby(code);
         broadcastRoomList();
     });
 
-
-    // restart entire match
-    socket.on("restartMatch", () => {
-
-        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
-
-        const room = getMyRoom();
-        const R = rooms.get(room);
-
-        if (!R) return;
-
-        if (socket.id !== R.hostId) return;
-
-        if (!R.matchOver) return;
-
-        // reset scores
-        for (const player of Object.values(R.players)) {
-            player.score = 0;
+    on("joinRoom", (payload) => {
+        payload = obj(payload);
+        const code = String(payload.room ?? "").trim().toUpperCase();
+        if (!/^[A-Z]{4}$/.test(code)) {
+            socket.emit("joinError", "Room codes are exactly 4 letters.");
+            return;
+        }
+        const R = rooms.get(code);
+        if (!R) {
+            socket.emit("joinError", `No party with code ${code}. Double-check it?`);
+            return;
+        }
+        if (R.isPrivate) {
+            const pass = String(payload.passcode ?? "").trim().toUpperCase();
+            if (!safeEqualHex(hashPass(pass), R.passHash)) {
+                socket.emit("joinError", pass ? "Wrong passcode." : "That party is private — enter its passcode.", {
+                    needsPasscode: true
+                });
+                return;
+            }
+        }
+        if (R.phase !== "lobby") {
+            socket.emit("joinError", "That game already started. Wait for the next one or start your own.");
+            return;
+        }
+        if (playerIds(R).length >= MAX_PLAYERS_PER_ROOM) {
+            socket.emit("joinError", "That party is full.");
+            return;
         }
 
+        const entry = prepareEntry(payload, "joinError");
+        if (!entry) return;
+
+        // prepareEntry may have removed a stale session; the room could be gone or full now.
+        if (!rooms.has(code)) {
+            socket.emit("joinError", "That party just closed.");
+            return;
+        }
+
+        leaveAnyRoom();
+        addPlayer(code, R, entry);
+
+        socket.emit("joined", { room: code, isHost: socket.id === R.hostId, isPrivate: !!R.isPrivate });
+        chatSystem.emitSystemMessage(code, `${entry.displayName} joined the party.`);
+        emitLobby(code);
+        broadcastRoomList();
+    });
+
+    on("listRooms", () => {
+        if (tooSoon(lastActionAt, "list:" + socket.id, 1000)) return;
+        socket.emit("roomList", getRoomList());
+    });
+
+    on("updateProfile", (payload) => {
+        // Change name/avatar while waiting in the lobby.
+        payload = obj(payload);
+        const { code, R } = myRoomState();
+        if (!R || R.phase !== "lobby") return;
+        const player = R.players[socket.id];
+        const name = cleanGameName(payload.displayName);
+        if (name) player.name = name;
+        if (payload.avatar) player.avatar = cleanAvatar(payload.avatar);
+        touchRoom(R);
+        emitLobby(code);
+    });
+
+    on("startGame", () => {
+        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
+        const { code, R } = myRoomState();
+        if (!R) return;
+        if (R.hostId !== socket.id) {
+            socket.emit("gameError", "Only the host can start the game.");
+            return;
+        }
+        if (R.phase !== "lobby") return;
+        if (connectedIds(R).length < MIN_PLAYERS) {
+            socket.emit("gameError", `You need at least ${MIN_PLAYERS} players online to start.`);
+            return;
+        }
+
+        for (const p of Object.values(R.players)) p.score = 0;
         R.matchOver = false;
         R.matchWinner = null;
-
         R.round = 0;
-        R.interviewerIndex = 0;
-
+        R.deck = {};
+        R.interviewerId = playerIds(R)[0];
         prepareRound(R);
 
+        chatSystem.emitAnnouncement(code, `Game on! Round 1 — ${R.players[R.interviewerId].name} is the interviewer.`);
+        emitRoom(code);
+        broadcastRoomList();
+    });
 
+    on("pickJob", (job) => {
+        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
+        const { code, R } = myRoomState();
+        if (!R || socket.id !== R.interviewerId || R.phase !== "chooseJob") return;
+        if (typeof job !== "string" || !R.jobOptions.includes(job)) return;
+
+        R.currentJob = job;
+        R.jobOptions = [];
+        R.phase = "chooseTraits";
+        touchRoom(R);
+        chatSystem.emitSystemMessage(code, `Now hiring: ${job}`);
+        emitGameState(code);
+    });
+
+    on("submitTraits", (picks) => {
+        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
+        const { code, R } = myRoomState();
+        if (!R || R.phase !== "chooseTraits") return;
+        if (socket.id === R.interviewerId) return;
+        if (R.submissions[socket.id]) {
+            socket.emit("gameError", "You already locked in your traits.");
+            return;
+        }
+        if (!Array.isArray(picks) || picks.length !== TRAITS_PER_CANDIDATE) return;
+        if (!picks.every((t) => typeof t === "string")) return;
+        if (new Set(picks).size !== TRAITS_PER_CANDIDATE) return;
+
+        const player = R.players[socket.id];
+        const hand = player.hand || [];
+        if (!picks.every((t) => hand.includes(t))) return;
+
+        player.hand = hand.filter((c) => !picks.includes(c));
+        R.submissions[socket.id] = { traits: picks.slice(), winner: false };
+
+        const cands = candidateIds(R);
+        if (cands.length > 0 && cands.every((id) => R.submissions[id])) {
+            startReveal(R);
+            chatSystem.emitSystemMessage(code, "Everyone's locked in. Interviews are starting!");
+        }
+        touchRoom(R);
+        emitGameState(code);
+    });
+
+    on("revealTrait", (trait) => {
+        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
+        const { code, R } = myRoomState();
+        if (!R || R.phase !== "reveal" || socket.id !== R.currentCandidateId) return;
+        const sub = R.submissions[socket.id];
+        if (!sub || typeof trait !== "string" || !sub.traits.includes(trait)) return;
+
+        const already = R.revealed[socket.id] || (R.revealed[socket.id] = []);
+        if (already.includes(trait) || already.length >= TRAITS_PER_CANDIDATE) return;
+        already.push(trait);
+        touchRoom(R);
+        emitGameState(code);
+    });
+
+    on("assignTwist", (payload) => {
+        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
+        const { targetId, twist } = obj(payload);
+        const { code, R } = myRoomState();
+        if (!R) return;
+        if (socket.id !== R.interviewerId) return socket.emit("gameError", "Only the interviewer can add a twist.");
+        if (R.phase !== "reveal") return;
+        if (targetId !== R.currentCandidateId || !R.submissions[targetId]) {
+            return socket.emit("gameError", "That candidate isn't on stage anymore.");
+        }
+        if (typeof twist !== "string" || !R.twistBank.includes(twist)) {
+            return socket.emit("gameError", "Pick one of the twist cards.");
+        }
+        if ((R.revealed[targetId] || []).length !== TRAITS_PER_CANDIDATE) {
+            return socket.emit("gameError", "Wait until all 3 traits are revealed.");
+        }
+        if (R.twistsAssigned[targetId]) return;
+
+        R.twistsAssigned[targetId] = twist;
+        R.twistBank = [];
+        touchRoom(R);
+        emitGameState(code);
+    });
+
+    on("endTurn", () => {
+        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
+        const { code, R } = myRoomState();
+        if (!R || R.phase !== "reveal" || socket.id !== R.interviewerId) return;
+        const pid = R.currentCandidateId;
+        if (!pid || !R.twistsAssigned[pid]) {
+            socket.emit("gameError", "Add a twist before moving on.");
+            return;
+        }
+        advanceStage(R);
+        if (R.phase === "judge") {
+            chatSystem.emitSystemMessage(code, "Interviews are done. Time to hire someone!");
+        }
+        touchRoom(R);
+        emitGameState(code);
+    });
+
+    on("selectWinner", (winnerId) => {
+        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
+        const { code, R } = myRoomState();
+        if (!R || socket.id !== R.interviewerId || R.phase !== "judge") return;
+        if (typeof winnerId !== "string" || !R.submissions[winnerId]) return;
+        if (Object.values(R.submissions).some((s) => s.winner)) return;
+
+        R.submissions[winnerId].winner = true;
+        const winner = R.players[winnerId];
+        if (winner) {
+            winner.score++;
+            if (winner.score >= MATCH_WIN_SCORE) {
+                R.matchOver = true;
+                R.matchWinner = winnerId;
+            }
+        }
+        touchRoom(R);
+        emitRoom(code);
         chatSystem.emitAnnouncement(
-            room,
-            "A new match has begun!"
+            code,
+            R.matchOver
+                ? `${winner?.name || "Someone"} got hired for the ${MATCH_WIN_SCORE}th time and wins the match! 🏆`
+                : `${winner?.name || "Someone"} got hired as ${R.currentJob}!`
         );
-
-        emitLobby(room);
-        emitGameState(room);
-        broadcastRoomList();
-
     });
 
-
-    socket.on("leaveRoom", () => {
-
-        const room = getMyRoom();
-
-        if (!room) {
-            socket.emit("leftRoom");
+    on("nextRound", () => {
+        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
+        const { code, R } = myRoomState();
+        if (!R || socket.id !== R.interviewerId || R.phase !== "judge" || R.matchOver) return;
+        if (!Object.values(R.submissions).some((s) => s.winner)) {
+            socket.emit("gameError", "Hire someone before starting the next round.");
             return;
         }
-
-        const R = rooms.get(room);
-
-        if (!R) {
-            socket.emit("leftRoom");
+        if (playerIds(R).length < MIN_PLAYERS) {
+            backToLobby(code, R, "Not enough players to keep going.");
+            emitRoom(code);
             return;
         }
+        R.interviewerId = nextInterviewerId(R);
+        prepareRound(R);
+        chatSystem.emitSystemMessage(code, `Round ${R.round} — ${R.players[R.interviewerId].name} is the interviewer.`);
+        emitGameState(code);
+        broadcastRoomList();
+    });
 
+    on("restartMatch", () => {
+        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
+        const { code, R } = myRoomState();
+        if (!R || socket.id !== R.hostId || !R.matchOver) return;
+        if (playerIds(R).length < MIN_PLAYERS) {
+            backToLobby(code, R, "Not enough players for another match.");
+            emitRoom(code);
+            return;
+        }
+        for (const p of Object.values(R.players)) p.score = 0;
+        R.matchOver = false;
+        R.matchWinner = null;
+        R.round = 0;
+        R.interviewerId = nextInterviewerId(R);
+        prepareRound(R);
+        chatSystem.emitAnnouncement(code, `New match! ${R.players[R.interviewerId].name} interviews first.`);
+        emitRoom(code);
+        broadcastRoomList();
+    });
 
-        const playerName =
-            R.players[socket.id]?.name || "Player";
+    on("returnToLobby", () => {
+        if (tooSoon(lastActionAt, socket.id, ACTION_COOLDOWN_MS)) return;
+        const { code, R } = myRoomState();
+        if (!R || socket.id !== R.hostId || R.phase === "lobby") return;
+        backToLobby(code, R, `${R.players[socket.id].name} (host) took everyone back to the lobby.`);
+        touchRoom(R);
+        emitLobby(code);
+        broadcastRoomList();
+    });
 
-        const leavingDuringGame =
-            R.phase !== "lobby";
+    // Spectators can throw tomatoes at whoever is on stage during interviews.
+    on("throwTomato", (payload) => {
+        const { x, y } = obj(payload);
+        const { code, R } = myRoomState();
+        if (!R || R.phase !== "reveal" || !R.currentCandidateId) return;
+        if (socket.id === R.currentCandidateId) return; // can't pelt yourself
 
+        const key = socket.data.accountId || socket.id;
+        const last = lastTomatoAt.get(key) || 0;
+        const wait = TOMATO_COOLDOWN_MS - (now() - last);
+        if (wait > 0) {
+            socket.emit("tomatoCooldown", { ms: wait });
+            return;
+        }
+        lastTomatoAt.set(key, now());
 
-        socket.rooms.forEach(r => {
-            if (rooms.has(r)) {
-                socket.leave(r);
-            }
+        // Where it lands on the résumé, as 0–1 fractions so it works on every screen size.
+        const clamp = (v) => (Number.isFinite(v) ? Math.min(0.95, Math.max(0.05, v)) : 0.2 + Math.random() * 0.6);
+        io.to(code).emit("tomatoThrown", {
+            id: crypto.randomUUID(),
+
+            targetId: R.currentCandidateId,
+            x: clamp(Number(x)),
+            y: clamp(Number(y)),
+            spin: crypto.randomInt(-40, 41),
+            cooldownMs: TOMATO_COOLDOWN_MS
         });
-
-        if (leavingDuringGame) {
-
-            chatSystem.emitSystemMessage(
-                room,
-                `${playerName} left the game.`
-            );
-
-        }
-
-
-        delete R.players[socket.id];
-        delete R.submissions[socket.id];
-        delete R.twistsAssigned[socket.id];
-        delete R.revealed[socket.id];
-
-        if (R.matchWinner === socket.id) {
-            R.matchWinner = null;
-        }
-
-
-        R._order = (R._order || []).filter(
-            id => id !== socket.id
-        );
-
-
-        const leavingStageIndex =
-            (R.stageOrder || []).indexOf(socket.id);
-
-
-        R.stageOrder = (R.stageOrder || []).filter(
-            id => id !== socket.id
-        );
-
-
-        if (socket.data.playerId) {
-            playerSessions.delete(socket.data.playerId);
-            socket.data.playerId = socket.data.accountId;
-        }
-
-        if (R.hostId === socket.id) {
-
-            const ids = Object.keys(R.players);
-
-            if (ids.length > 0) {
-
-                R.hostId = ids[0];
-
-                chatSystem.emitSystemMessage(
-                    room,
-                    `${R.players[R.hostId]?.name || "A player"} is now the host.`
-                );
-
-            } else {
-
-                R.hostId = null;
-
-            }
-        }
-
-        if (R.interviewerId === socket.id) {
-
-            if (Object.keys(R.players).length > 0) {
-
-                prepareRound(R);
-
-            } else {
-
-                R.interviewerId = null;
-
-            }
-
-        }
-
-     
-
-        if (R.currentCandidateId === socket.id) {
-
-            if (R.stageOrder.length === 0) {
-
-                R.currentCandidateId = null;
-                R.stageIndex = 0;
-
-                R.phase =
-                    Object.keys(R.submissions).length > 0
-                        ? "judge"
-                        : "chooseTraits";
-
-            } else {
-
-                R.stageIndex = Math.min(
-                    leavingStageIndex,
-                    R.stageOrder.length - 1
-                );
-
-                if (R.stageIndex < 0) {
-                    R.stageIndex = 0;
-                }
-
-                R.currentCandidateId =
-                    R.stageOrder[R.stageIndex];
-
-                refillTwistChoices(R, 3);
-
-            }
-
-        }
-
-        if (Object.keys(R.players).length === 0) {
-
-            chatSystem.deleteRoomChat(room);
-
-            rooms.delete(room);
-
-        }
-        else {
-
-            touchRoom(R);
-
-            emitLobby(room);
-
-            emitGameState(room);
-
-        }
-
-     
-
-
-        if (rooms.has(room)) {
-
-            touchRoom(R);
-
-        }
-
-        broadcastRoomList();
-
-        socket.emit("leftRoom");
-
+        touchRoom(R);
     });
 
+    on("leaveRoom", () => {
+        leaveAnyRoom();
+        socket.emit("leftRoom");
+    });
 
-
-   
-
-
-
-    // Temporary disconnect: allow Safari/mobile players to return.
     socket.on("disconnect", () => {
-        const playerId = socket.data.playerId;
-
-        function clearRateLimits() {
+        try {
             lastActionAt.delete(socket.id);
+            lastActionAt.delete("list:" + socket.id);
+            lastCreateJoinAt.delete(socket.id); lastActionAt.delete("auth:" + socket.id);
 
-            lastCreateJoinAt.delete(socket.id);
-        }
+            const accountId = socket.data.accountId;
+            if (!accountId) return;
+            const session = playerSessions.get(accountId);
+            if (!session || session.socketId !== socket.id) return;
 
-        if (!playerId) {
-            clearRateLimits();
-            return;
-        }
-
-        const session = playerSessions.get(playerId);
-
-        // Ignore stale disconnects from an older socket.
-        if (
-            !session ||
-            session.socketId !== socket.id
-        ) {
-            clearRateLimits();
-            return;
-        }
-
-        const R = rooms.get(session.roomCode);
-        const player = R?.players?.[socket.id];
-
-        if (!R || !player) {
-            playerSessions.delete(playerId);
-            clearRateLimits();
-            return;
-        }
-
-        // Keep all game data, but mark the player offline.
-        player.connected = false;
-
-        const disconnectedName =
-            player.name ||
-            socket.data.gameName ||
-            socket.data.accountUsername ||
-            "Player";
-
-
-        chatSystem.emitSystemMessage(
-            session.roomCode,
-            `${disconnectedName} disconnected. ` +
-            "Waiting up to 90 seconds for them to reconnect…"
-        );
-
-        if (session.disconnectTimer) {
-            clearTimeout(session.disconnectTimer);
-        }
-
-        const disconnectedSocketId = socket.id;
-        const disconnectedRoomCode = session.roomCode;
-
-        session.disconnectTimer = setTimeout(() => {
-            const latestSession =
-                playerSessions.get(playerId);
-
-            // The player already reconnected with another socket.
-            if (
-                !latestSession ||
-                latestSession.socketId !==
-                disconnectedSocketId
-            ) {
+            const code = session.roomCode;
+            const R = rooms.get(code);
+            const player = R?.players?.[socket.id];
+            if (!R || !player) {
+                playerSessions.delete(accountId);
                 return;
             }
 
-            permanentlyRemovePlayer(
-                disconnectedRoomCode,
-                disconnectedSocketId,
-                disconnectedName
-            );
+            player.connected = false;
+            chatSystem.emitSystemMessage(code, `${player.name} lost connection. Holding their seat for 90 seconds…`);
+            emitRoom(code);
 
-            playerSessions.delete(playerId);
-        }, RECONNECT_GRACE_MS);
+            if (session.disconnectTimer) clearTimeout(session.disconnectTimer);
+            const sid = socket.id;
+            session.disconnectTimer = setTimeout(() => {
+                try {
+                    const latest = playerSessions.get(accountId);
+                    if (!latest || latest.socketId !== sid) return;
+                    removePlayer(code, sid, { reason: "timeout" });
+                    playerSessions.delete(accountId);
+                } catch (error) {
+                    console.error("Reconnect timeout error:", error);
+                }
+            }, RECONNECT_GRACE_MS);
+        } catch (error) {
+            console.error("Disconnect handler error:", error);
+        }
+    });
+});
 
-        clearRateLimits();
-    }); // closes socket.on("disconnect")
+// ---------------------------------------------------------------------------
+// Startup
+// ---------------------------------------------------------------------------
 
-}); // closes io.on("connection")
+process.on("unhandledRejection", (reason) => {
+    console.error("Unhandled promise rejection:", reason);
+});
 
-const PORT = process.env.PORT || 3000;
+process.on("uncaughtException", (error) => {
+    console.error("Uncaught exception (server kept running):", error);
+});
 
 async function startServer() {
     try {
         await initializeDatabase();
-
-        await pool.query(`
-    DELETE FROM login_tokens
-    WHERE expires_at <= EXTRACT(EPOCH FROM NOW()) * 1000
-`);
-
+        await pool.query("DELETE FROM login_tokens WHERE expires_at <= EXTRACT(EPOCH FROM NOW()) * 1000");
         server.listen(PORT, () => {
-            console.log(
-                `Lumpia Fart server running on port ${PORT}`
-            );
+            console.log(`Lumpia Fart server running on port ${PORT}`);
         });
     } catch (error) {
-        console.error(
-            "Server startup failed:",
-            error
-        );
-
+        console.error("Server startup failed:", error);
         process.exit(1);
     }
 }
-
-setInterval(async () => {
-
-    try {
-
-        await pool.query(`
-            DELETE FROM login_tokens
-            WHERE expires_at <= EXTRACT(EPOCH FROM NOW()) * 1000
-        `);
-
-    }
-
-    catch (err) {
-
-        console.error(
-            "Failed cleaning expired login tokens:",
-            err
-        );
-
-    }
-
-}, 60 * 60 * 1000);
-
-
 
 startServer();

@@ -89,11 +89,18 @@ async function createLoginToken(accountId) {
     const expiresAt =
         Date.now() + 7 * 24 * 60 * 60 * 1000;
 
+    // Keep the newest few sessions so phone + laptop can both stay logged in.
     await pool.query(
         `
-DELETE FROM login_tokens
-WHERE account_id = $1
-`,
+        DELETE FROM login_tokens
+        WHERE account_id = $1
+          AND token_hash NOT IN (
+              SELECT token_hash FROM login_tokens
+              WHERE account_id = $1
+              ORDER BY expires_at DESC
+              LIMIT 4
+          )
+        `,
         [accountId]
     );
 
@@ -118,7 +125,7 @@ async function registerAccount(username, password) {
 
     if (!isValidUsername(displayUsername)) {
         throw new Error(
-            "Username must be 3–20 characters and use only letters, numbers, or underscores."
+            "Username must be 3â€“20 characters and use only letters, numbers, or underscores."
         );
     }
 
@@ -183,6 +190,10 @@ async function registerAccount(username, password) {
 }
 
 async function loginAccount(username, password) {
+    if (typeof username !== "string" || typeof password !== "string" || !password) {
+        throw new Error("Incorrect username or password.");
+    }
+
     const result = await pool.query(
         `
         SELECT

@@ -21,7 +21,7 @@ const crypto = require("crypto");
 */
 
 const DEFAULTS = Object.freeze({
-    maxMessageLength: 180,
+    maxMessageLength: 200,
     maxHistoryLength: 100,
 
     messageCooldownMs: 700,
@@ -656,71 +656,49 @@ function createChatSystem(options = {}) {
             });
     }
 
-    function registerSocket(socket) {
+    function registerSocket(socket, safeOn) {
         if (!socket) {
-            throw new Error(
-                "registerSocket requires a Socket.IO socket."
-            );
+            throw new Error("registerSocket requires a Socket.IO socket.");
         }
 
-        socket.on(
-            "chat:send",
-            (
-                payload = {},
-                acknowledgement
-            ) => {
-                const rawMessage =
-                    typeof payload === "string"
-                        ? payload
-                        : payload.message;
+        // Use the server's crash-proof wrapper when provided.
+        const on = typeof safeOn === "function"
+            ? safeOn
+            : (event, handler) => socket.on(event, handler);
 
-                sendPlayerMessage(
-                    socket,
-                    rawMessage,
-                    acknowledgement
-                );
-            }
-        );
+        on("chat:send", (payload, acknowledgement) => {
+            const rawMessage =
+                typeof payload === "string"
+                    ? payload
+                    : payload && typeof payload === "object"
+                        ? payload.message
+                        : "";
 
-        socket.on(
-            "chat:history:request",
-            () => {
-                emitHistory(socket);
-            }
-        );
+            sendPlayerMessage(
+                socket,
+                rawMessage,
+                typeof acknowledgement === "function" ? acknowledgement : null
+            );
+        });
 
-        socket.on(
-            "chat:typing:start",
-            () => {
-                startTyping(socket);
-            }
-        );
+        on("chat:history:request", () => {
+            emitHistory(socket);
+        });
 
-        socket.on(
-            "chat:typing:stop",
-            () => {
-                stopTyping(socket);
-            }
-        );
+        on("chat:typing:start", () => {
+            startTyping(socket);
+        });
 
-        /*
-            This listener only cleans chat-specific connection state.
-            Your existing server.js disconnect listener can remain.
-        */
-        socket.on(
-            "disconnect",
-            () => {
-                clearTypingTimer(socket.id);
+        on("chat:typing:stop", () => {
+            stopTyping(socket);
+        });
 
-                messageRateState.delete(
-                    socket.id
-                );
-
-                typingRateState.delete(
-                    socket.id
-                );
-            }
-        );
+        // Only cleans chat-specific connection state.
+        socket.on("disconnect", () => {
+            clearTypingTimer(socket.id);
+            messageRateState.delete(socket.id);
+            typingRateState.delete(socket.id);
+        });
     }
 
     function emitSystemMessage(
